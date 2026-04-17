@@ -9,15 +9,43 @@ char *FILENAME = "file.txt";
 #include <unistd.h>
 #include <stdio.h>
 #include <limits.h>
+#include <string.h>
 
 int main() {
+    char *content = fcontent(FILENAME);
+    if(content == NULL) return 1;
+
+    TokenList old_tokens = lex(sv_from_cstr(content));
+    if(haserror()) {
+        fprintf(stderr, "%s\n", geterror());
+        free(content);
+        return 1;
+    }
+    free(content);
+
+    Expression *old = NULL;
+
+    if(old_tokens.len != 0) {
+        old = parse(old_tokens, 0, old_tokens.len);
+        if(haserror()) {
+            fprintf(stderr, "%s\n", geterror());
+            arrfree(old_tokens);
+            return 1;
+        }
+
+        number value = expr_eval(old);
+        printf("value=%.2f\n", value);
+    }
+
     int fd = inotify_init();
     if (fd < 0) {
         perror("inotify_init");
         return 1;
     }
 
-    int wd = inotify_add_watch(fd, FILENAME, IN_MODIFY);
+    int wd = inotify_add_watch(fd, FILENAME,
+        IN_MODIFY | IN_CLOSE_WRITE | IN_MOVE_SELF | IN_DELETE_SELF);
+
     if (wd < 0) {
         perror("inotify_add_watch");
         return 1;
@@ -39,10 +67,71 @@ int main() {
             struct inotify_event *event =
                 (struct inotify_event *)&buffer[i];
 
-            if (event->mask & IN_MODIFY) {
-                printf("File modified!\n");
+            if (event->mask & (IN_MODIFY | IN_CLOSE_WRITE)) {
 
-                // 👉 here you trigger incremental pipeline
+                usleep(50000); // 🔥 50ms (same as Sleep)
+
+                char *new_content = NULL;
+
+                // 🔁 retry logic (same as Windows)
+                for (int j = 0; j < 5; j++) {
+                    new_content = fcontent(FILENAME);
+                    if (new_content) break;
+                    usleep(10000);
+                }
+
+                if (new_content == NULL) {
+                    i += sizeof(struct inotify_event) + event->len;
+                    continue;
+                }
+
+                printf("new_content: %s\n", new_content);
+
+                clearerror();
+
+                TokenList new_tokens = lex(sv_from_cstr(new_content));
+                if(haserror() || new_tokens.len == 0) {
+                    fprintf(stderr, "%s\n", geterror());
+                    free(new_content);
+                    i += sizeof(struct inotify_event) + event->len;
+                    continue;
+                }
+                free(new_content);
+
+                size_t start = 0;
+                size_t end   = 0;
+
+                tokens_diff(old_tokens, new_tokens, &start, &end);
+                tokens_find_safe_boundaries(new_tokens, &start, &end);
+
+                Expression *new_part = parse(new_tokens, start, end);
+                if(haserror()) {
+                    fprintf(stderr, "%s\n", geterror());
+                    arrfree(new_tokens);
+                    i += sizeof(struct inotify_event) + event->len;
+                    continue;
+                }
+
+                Expression *new = expr_find_range_and_replace(old, new_part, start, end);
+
+                if(old_tokens.size != 0) {
+                    arrfree(old_tokens);
+                }
+
+                old_tokens = new_tokens;
+                old = new;
+
+                number value = expr_eval(old);
+                printf("value=%.2f\n", value);
+            }
+
+            // 🔥 file replaced → re-watch (CRITICAL)
+            if (event->mask & (IN_MOVE_SELF | IN_DELETE_SELF)) {
+                printf("file replaced, re-watching...\n");
+
+                inotify_rm_watch(fd, wd);
+                wd = inotify_add_watch(fd, FILENAME,
+                    IN_MODIFY | IN_CLOSE_WRITE | IN_MOVE_SELF | IN_DELETE_SELF);
             }
 
             i += sizeof(struct inotify_event) + event->len;
@@ -50,9 +139,10 @@ int main() {
     }
 
     close(fd);
+    if(old != NULL) expr_free(old);
+
     return 0;
 }
-
 
 #elif defined(_WIN32)
 
@@ -191,7 +281,7 @@ int main() {
     }
 
     CloseHandle(dir);
-    expr_free(old);
+    if(old != NULL) expr_free(old);
 
     return 0;
 }
