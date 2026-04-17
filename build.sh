@@ -1,0 +1,1 @@
+cc main.c -o main -ggdb2 -Wall -Wextra -Werror -I./clib
